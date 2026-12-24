@@ -8,9 +8,12 @@ Layered:
   2. `diff_against_state` (pure — the heart of the feature)
   3. Endpoint validation (404 / 400) using the existing patterns from
      the polyglot endpoint tests
+  4. A second run of the whole ingest over the GitLab Compare fast path
 """
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -209,3 +212,140 @@ class TestIncrementalEndpointValidation:
         assert bg.tasks[0].kwargs["languages"] == ["python"]
         # The mode string is what routes the job to the incremental ingest path.
         assert bg.tasks[0].kwargs["mode"] == "polyglot-incremental"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Compare fast path, end to end
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _java(name, value=1):
+    return f"public class {name} {{ public int get() {{ return {value}; }} }}\n"
+
+
+class _FakeProject:
+    """The parts of a python-gitlab project the ingest reads. A commit is a
+    `{path: content}` dict, and its SHA is its position in `history`."""
+
+    def __init__(self, files):
+        self.history = [files]
+        self.diffs = []
+        self.commits = SimpleNamespace(
+            get=lambda branch: SimpleNamespace(id=f"sha{len(self.history) - 1}"),
+        )
+        self.files = SimpleNamespace(get=self._get_file)
+
+    def push(self, files, diffs):
+        self.history.append(files)
+        self.diffs = diffs
+
+    def _at(self, ref):
+        return self.history[int(ref[3:]) if ref.startswith("sha") else -1]
+
+    def _get_file(self, file_path, ref):
+        return SimpleNamespace(decode=lambda: self._at(ref)[file_path].encode())
+
+    def repository_tree(self, ref, **_):
+        return [{"type": "blob", "path": path} for path in self._at(ref)]
+
+    def repository_compare(self, prev_sha, new_sha):
+        return {"diffs": self.diffs}
+
+
+def _diff(old_path, new_path=None, **flags):
+    return {"old_path": old_path, "new_path": new_path or old_path,
+            "new_file": False, "renamed_file": False, "deleted_file": False, **flags}
+
+
+class TestCompareFastPath:
+
+    A, B, C = _java("A"), _java("B"), _java("C")
+
+    @pytest.fixture
+    def project(self, monkeypatch):
+        project = _FakeProject({"A.java": self.A, "B.java": self.B, "C.java": self.C})
+        client = SimpleNamespace(projects=SimpleNamespace(get=lambda repo: project))
+        monkeypatch.setitem(sys.modules, "gitlab", SimpleNamespace(Gitlab=lambda *a, **kw: client))
+        return project
+
+    @pytest.fixture
+    def ingest(self, monkeypatch):
+        """Run the real ingest, then return its report and what is indexed."""
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from app.core.database import Base
+        from app.models.code_repo_file_state import CodeRepoFileState
+        from app.models.code_repo_state import CodeRepoState
+        from app.models.document_chunk import DocumentChunk
+        from app.rag import code_ingestion as ci
+
+        monkeypatch.setattr(ci, "embed_chunks_with_cache", lambda db, batch: [[0.0] * 768 for _ in batch])
+        # .env.example turns this on, and it would call a real LLM.
+        monkeypatch.setattr(ci.settings, "use_code_multiview_embedding", False)
+        monkeypatch.setattr(ci.settings, "use_gitlab_archive_fetch", False)
+        engine = create_engine("sqlite://")
+        Base.metadata.create_all(engine, tables=[
+            DocumentChunk.__table__, CodeRepoFileState.__table__, CodeRepoState.__table__])
+        session = sessionmaker(bind=engine)
+
+        def run():
+            with session() as db:
+                report = ci.ingest_polyglot_repo_incremental(
+                    db, "repo-1", "grp/proj", "main", languages=["java"])
+            with session() as db:
+                chunks = {path for (path,) in db.query(DocumentChunk.source_file)}
+                state = {path for (path,) in db.query(CodeRepoFileState.source_file)}
+            assert chunks == state
+            return report, chunks
+
+        yield run
+        engine.dispose()
+
+    def test_no_new_commits_deletes_nothing(self, project, ingest):
+        ingest()
+        report, indexed = ingest()
+        assert indexed == {"A.java", "B.java", "C.java"}
+        assert (report["files_deleted"], report["chunks_deleted"]) == (0, 0)
+
+    def test_modified_file_leaves_the_others_indexed(self, project, ingest):
+        ingest()
+        project.push({"A.java": _java("A", 2), "B.java": self.B, "C.java": self.C}, [_diff("A.java")])
+        report, indexed = ingest()
+        assert indexed == {"A.java", "B.java", "C.java"}
+        assert (report["files_modified"], report["files_deleted"]) == (1, 0)
+
+    def test_deleted_file_is_the_only_one_removed(self, project, ingest):
+        ingest()
+        project.push({"A.java": self.A, "B.java": self.B}, [_diff("C.java", deleted_file=True)])
+        report, indexed = ingest()
+        assert indexed == {"A.java", "B.java"}
+        assert report["files_deleted"] == 1
+
+    def test_renamed_file_drops_its_old_path(self, project, ingest):
+        ingest()
+        project.push({"A.java": self.A, "B.java": self.B, "D.java": self.C},
+                     [_diff("C.java", "D.java", renamed_file=True)])
+        _, indexed = ingest()
+        assert indexed == {"A.java", "B.java", "D.java"}
+
+    def test_file_renamed_to_an_unindexed_extension_is_removed(self, project, ingest):
+        ingest()
+        project.push({"A.java": self.A, "B.java": self.B, "C.txt": self.C},
+                     [_diff("C.java", "C.txt", renamed_file=True)])
+        _, indexed = ingest()
+        assert indexed == {"A.java", "B.java"}
+
+    def test_renaming_a_file_that_is_not_indexed_changes_nothing(self, project, ingest):
+        ingest()
+        project.push(project.history[0], [_diff("a.png", "b.png", renamed_file=True)])
+        report, indexed = ingest()
+        assert indexed == {"A.java", "B.java", "C.java"}
+        assert report["files_deleted"] == 0
+
+    def test_path_reused_after_a_rename_stays_indexed(self, project, ingest):
+        ingest()
+        project.push({"A.java": self.A, "B.java": self.B, "C.java": _java("New"), "D.java": self.C},
+                     [_diff("C.java", "D.java", renamed_file=True), _diff("C.java", new_file=True)])
+        report, indexed = ingest()
+        assert indexed == {"A.java", "B.java", "C.java", "D.java"}
+        assert report["files_deleted"] == 0
