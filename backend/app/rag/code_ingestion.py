@@ -198,7 +198,7 @@ def _fetch_changed_paths_via_compare(
     between `prev_sha` and `new_sha`. Returns:
 
         ([{"path", "content", "language"}, ...]  ← added + modified
-         [deleted_path, ...])                    ← removed in `new_sha`
+         [deleted_path, ...])                    ← gone in `new_sha`, incl. renamed away
 
     or None on any structural failure — the caller falls back to the
     full-fetch SHA-hash diff path.
@@ -235,7 +235,13 @@ def _fetch_changed_paths_via_compare(
     ext_set = {e.lower() for e in extensions}
     changed: list[tuple[str, str]] = []     # (path, status)  status in {"added","modified","deleted"}
     seen_paths: set[str] = set()
-    for d in diffs:
+    # GitLab reports a rename as one entry, so its old path is not listed as
+    # deleted. Added last so that a path reused by another file is kept.
+    renamed_away = [
+        {"old_path": d.get("old_path"), "deleted_file": True}
+        for d in diffs if d.get("renamed_file")
+    ]
+    for d in [*diffs, *renamed_away]:
         path = d.get("new_path") or d.get("old_path")
         if not path or path in seen_paths:
             continue
@@ -1609,17 +1615,9 @@ def ingest_polyglot_repo_incremental(
             added = diff["added"]
             modified = diff["modified"]
             unchanged: list[dict] = []   # not meaningful in fast path
-            # TODO(— BUG flagged in review, NOT fixed on retrofit):
-            # `files` here is ONLY the compare-changed files, so
-            # diff_against_state computes deleted = prior_state.keys() - {those
-            # few files} = EVERY unchanged file in the repo. ORing that into
-            # `deleted` makes the fast path wipe the entire index (chunks +
-            # file-state) on the first real changed-commit run. Deletions are
-            # already authoritative in `deleted_from_compare` — use only that:
-            #   deleted = sorted(deleted_from_compare)
-            # and add a fast-path test (prior_state full, files=1 modified →
-            # deleted == []).
-            deleted = sorted(set(diff["deleted"]) | set(deleted_from_compare))
+            # Not diff["deleted"]: `files` holds only the changed files, so it
+            # would list every unchanged file as deleted.
+            deleted = sorted(deleted_from_compare)
             logger.info(
                 "Incremental fast path: compare(%s..%s) drove the delta",
                 (prev_sha or "")[:12], (new_sha or "")[:12],
